@@ -16,7 +16,10 @@ static uint32_t message_count = 0;
 
 static void espnow_communication_task(void *pvParameters);
 
-static uint8_t master_mac[]={0x7c,0x2c,0x67,0x7c,0x7c,0x68};
+static uint8_t master_mac[] = {
+    HOST_MAC_ADDR_0, HOST_MAC_ADDR_1, HOST_MAC_ADDR_2,
+    HOST_MAC_ADDR_3, HOST_MAC_ADDR_4, HOST_MAC_ADDR_5
+};
 
 esp_err_t espnow_task_start(void)
 {

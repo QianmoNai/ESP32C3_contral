@@ -23,11 +23,11 @@
 // #define HOST_MAC_ADDR_4 0xEE
 // #define HOST_MAC_ADDR_5 0xFF
 
-#define HOST_MAC_ADDR_0 0x7C
-#define HOST_MAC_ADDR_1 0x2C
-#define HOST_MAC_ADDR_2 0x67
-#define HOST_MAC_ADDR_3 0x7C
-#define HOST_MAC_ADDR_4 0x7C
-#define HOST_MAC_ADDR_5 0x68
+#define HOST_MAC_ADDR_0 0xAC
+#define HOST_MAC_ADDR_1 0xEB
+#define HOST_MAC_ADDR_2 0xE6
+#define HOST_MAC_ADDR_3 0x1D
+#define HOST_MAC_ADDR_4 0xD7
+#define HOST_MAC_ADDR_5 0x84
 
 #endif // WIFI_CONFIG_H

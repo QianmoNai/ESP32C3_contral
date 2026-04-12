@@ -55,9 +55,11 @@ static uint32_t ble_button_count = 0;
 static int ble_last_button = -1;
 static bool ble_last_send_ok = false;
 static char ble_status_text[BLE_STATUS_TEXT_LEN] = "BLE INIT";
+static char ble_notify_text[BLE_STATUS_PAYLOAD_LEN] = "BLE INIT";
 static char ble_status_payload[BLE_STATUS_PAYLOAD_LEN] = "ble=init;espnow=down";
 static char ble_last_config[BLE_CONFIG_LEN] = "";
 static uint16_t ble_last_config_len = 0;
+static uint32_t ble_config_version = 0;
 
 static void ble_manager_host_task(void *param);
 static void ble_manager_on_reset(int reason);
@@ -71,6 +73,9 @@ static void ble_manager_start_advertising(void);
 static void ble_manager_compose_status_locked(void);
 static void ble_manager_refresh_status(bool notify);
 static void ble_manager_set_status_text_locked(const char *text);
+static void ble_manager_set_notify_text_locked(const char *text);
+static void ble_manager_notify_payload(const char *payload);
+static bool ble_manager_is_self_check_command(const char *data, uint16_t len);
 
 static const struct ble_gatt_svc_def ble_gatt_svcs[] = {
     {
@@ -103,6 +108,40 @@ static void ble_manager_set_status_text_locked(const char *text)
 
     strncpy(ble_status_text, text, sizeof(ble_status_text) - 1);
     ble_status_text[sizeof(ble_status_text) - 1] = '\0';
+}
+
+static void ble_manager_set_notify_text_locked(const char *text)
+{
+    if (text == NULL) {
+        return;
+    }
+
+    strncpy(ble_notify_text, text, sizeof(ble_notify_text) - 1);
+    ble_notify_text[sizeof(ble_notify_text) - 1] = '\0';
+}
+
+static bool ble_manager_is_self_check_command(const char *data, uint16_t len)
+{
+    uint16_t start = 0;
+    uint16_t end = len;
+
+    if (data == NULL || len == 0) {
+        return false;
+    }
+
+    while (start < end &&
+           (data[start] == ' ' || data[start] == '\r' ||
+            data[start] == '\n' || data[start] == '\t')) {
+        start++;
+    }
+
+    while (end > start &&
+           (data[end - 1] == ' ' || data[end - 1] == '\r' ||
+            data[end - 1] == '\n' || data[end - 1] == '\t' || data[end - 1] == '\0')) {
+        end--;
+    }
+
+    return (end - start) == 1 && (uint8_t)data[start] == 0xA4;
 }
 
 static void ble_manager_compose_status_locked(void)
@@ -146,15 +185,32 @@ static void ble_manager_compose_status_locked(void)
 
 static void ble_manager_refresh_status(bool notify)
 {
-    char payload_copy[BLE_STATUS_PAYLOAD_LEN];
-    bool should_notify = false;
-    uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    char notify_copy[BLE_STATUS_PAYLOAD_LEN];
 
     portENTER_CRITICAL(&ble_lock);
     ble_manager_compose_status_locked();
-    strncpy(payload_copy, ble_status_payload, sizeof(payload_copy) - 1);
-    payload_copy[sizeof(payload_copy) - 1] = '\0';
-    should_notify = notify && ble_connected && ble_notify_enabled;
+    strncpy(notify_copy, ble_notify_text, sizeof(notify_copy) - 1);
+    notify_copy[sizeof(notify_copy) - 1] = '\0';
+    portEXIT_CRITICAL(&ble_lock);
+
+    if (!notify) {
+        return;
+    }
+
+    ble_manager_notify_payload(notify_copy);
+}
+
+static void ble_manager_notify_payload(const char *payload)
+{
+    bool should_notify = false;
+    uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+
+    if (payload == NULL || payload[0] == '\0') {
+        return;
+    }
+
+    portENTER_CRITICAL(&ble_lock);
+    should_notify = ble_connected && ble_notify_enabled;
     conn_handle = ble_conn_handle;
     portEXIT_CRITICAL(&ble_lock);
 
@@ -162,7 +218,7 @@ static void ble_manager_refresh_status(bool notify)
         return;
     }
 
-    struct os_mbuf *om = ble_hs_mbuf_from_flat(payload_copy, strlen(payload_copy));
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(payload, strlen(payload));
     if (om == NULL) {
         ESP_LOGW(TAG, "Failed to allocate notify buffer");
         return;
@@ -215,6 +271,9 @@ static int ble_manager_config_access(uint16_t conn_handle, uint16_t attr_handle,
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
         char config_copy[BLE_CONFIG_LEN];
+        const uint8_t *send_data = NULL;
+        uint16_t send_len = 0;
+        bool is_self_check = false;
         uint16_t out_len = 0;
         int rc = ble_hs_mbuf_to_flat(ctxt->om, config_copy, sizeof(config_copy) - 1, &out_len);
         if (rc != 0) {
@@ -222,21 +281,36 @@ static int ble_manager_config_access(uint16_t conn_handle, uint16_t attr_handle,
         }
 
         config_copy[out_len] = '\0';
+        is_self_check = ble_manager_is_self_check_command(config_copy, out_len);
+        if (is_self_check) {
+            static const uint8_t self_check_command = 0xA4;
+            send_data = &self_check_command;
+            send_len = 1;
+        } else {
+            send_data = (const uint8_t *)config_copy;
+            send_len = out_len;
+        }
 
         esp_err_t send_ret = ESP_ERR_INVALID_SIZE;
-        if (out_len > 0) {
-            send_ret = espnow_comm_send_to_host((const uint8_t *)config_copy, (uint8_t)out_len);
+        if (send_len > 0) {
+            send_ret = espnow_comm_send_to_host(send_data, (uint8_t)send_len);
         }
 
         portENTER_CRITICAL(&ble_lock);
         memcpy(ble_last_config, config_copy, out_len);
         ble_last_config[out_len] = '\0';
         ble_last_config_len = out_len;
+        ble_config_version++;
         ble_last_send_ok = (send_ret == ESP_OK);
+        if (!is_self_check) {
+            ble_manager_set_notify_text_locked(send_ret == ESP_OK ? "发送成功" : "发送失败");
+        }
         portEXIT_CRITICAL(&ble_lock);
 
         ESP_LOGI(TAG, "BLE write %u bytes -> ESP-NOW host: %s", out_len, esp_err_to_name(send_ret));
-        ble_manager_refresh_status(true);
+        if (!is_self_check) {
+            ble_manager_refresh_status(true);
+        }
         return 0;
     }
 
@@ -427,6 +501,7 @@ esp_err_t ble_manager_init(void)
     portENTER_CRITICAL(&ble_lock);
     ble_initialized = true;
     ble_manager_set_status_text_locked("BLE INIT");
+    ble_manager_set_notify_text_locked("BLE INIT");
     portEXIT_CRITICAL(&ble_lock);
     ble_manager_refresh_status(false);
 
@@ -445,10 +520,42 @@ const char *ble_manager_get_status_text(void)
     return ble_status_text;
 }
 
+uint16_t ble_manager_copy_last_config(char *buffer, size_t buffer_len)
+{
+    uint16_t config_len;
+    size_t copy_len = 0;
+
+    portENTER_CRITICAL(&ble_lock);
+    config_len = ble_last_config_len;
+    if (buffer != NULL && buffer_len > 0) {
+        copy_len = config_len < (buffer_len - 1) ? config_len : (buffer_len - 1);
+        memcpy(buffer, ble_last_config, copy_len);
+    }
+    portEXIT_CRITICAL(&ble_lock);
+
+    if (buffer != NULL && buffer_len > 0) {
+        buffer[copy_len] = '\0';
+    }
+
+    return config_len;
+}
+
+uint32_t ble_manager_get_config_version(void)
+{
+    uint32_t config_version;
+
+    portENTER_CRITICAL(&ble_lock);
+    config_version = ble_config_version;
+    portEXIT_CRITICAL(&ble_lock);
+
+    return config_version;
+}
+
 void ble_manager_set_espnow_ready(bool ready)
 {
     portENTER_CRITICAL(&ble_lock);
     ble_espnow_ready = ready;
+    ble_manager_set_notify_text_locked(ready ? "ESP-NOW就绪" : "ESP-NOW离线");
     portEXIT_CRITICAL(&ble_lock);
     ble_manager_refresh_status(true);
 }
@@ -459,6 +566,15 @@ void ble_manager_update_button(uint32_t count, int last_button, bool send_ok)
     ble_button_count = count;
     ble_last_button = last_button;
     ble_last_send_ok = send_ok;
+    ble_manager_set_notify_text_locked(send_ok ? "发送成功" : "发送失败");
     portEXIT_CRITICAL(&ble_lock);
     ble_manager_refresh_status(true);
+}
+
+void ble_manager_notify_status_message(const char *message)
+{
+    portENTER_CRITICAL(&ble_lock);
+    ble_manager_set_notify_text_locked(message);
+    portEXIT_CRITICAL(&ble_lock);
+    ble_manager_notify_payload(message);
 }

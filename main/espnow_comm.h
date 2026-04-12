@@ -29,6 +29,14 @@ typedef struct {
     uint8_t len;                          // 数据长度
 } espnow_message_t;
 
+typedef enum {
+    ESPNOW_SELF_CHECK_IDLE = 0,
+    ESPNOW_SELF_CHECK_WAITING,
+    ESPNOW_SELF_CHECK_PASS,
+    ESPNOW_SELF_CHECK_FAIL,
+    ESPNOW_SELF_CHECK_HOST_OFFLINE,
+} espnow_self_check_status_t;
+
 /**
  * @brief 初始化ESP-NOW通信
  * 
@@ -73,6 +81,8 @@ esp_err_t espnow_comm_send_unicast(const uint8_t* mac_addr, const uint8_t* data,
  *         - ESP_ERR_INVALID_ARG: 参数无效
  */
 esp_err_t espnow_comm_receive(espnow_message_t* msg);
+
+espnow_self_check_status_t espnow_comm_get_last_self_check_status(void);
 
 /**
  * @brief 检查ESP-NOW通信状态

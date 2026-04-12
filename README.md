@@ -2,7 +2,7 @@
 
 ## 功能概述
 
-本项目在原有 ESP-NOW 通信功能的基础上，增加了**4 路按键检测**和 **0.96 寸 SSD1306 OLED 显示**功能。当检测到按键按下时，会自动通过 ESP-NOW 将按键号码发送给主机设备，同时在 OLED 上实时显示系统状态、最近按键和发送结果。
+本项目在原有 ESP-NOW 通信功能的基础上，增加了**4 路按键检测**、**0.96 寸 SSD1306 OLED 显示**和 **BLE 状态/透传**功能。按键默认用于控制 OLED 菜单；每次进入 **Self-checking** 界面都会通过 ESP-NOW 向主机发送一次 `A4`，进入“按键控制”界面后按键 1-3 会继续发送控制命令：`A1` 启动、`A2` 停止、`A3` 重启。
 
 ## 硬件连接
 
@@ -11,10 +11,10 @@
 
 | 按键编号 | GPIO 引脚 | 触发方式 | 内部上拉 |
 |---------|----------|---------|---------|
-| Button 0 | GPIO 0   | 低电平触发 | 启用 |
 | Button 1 | GPIO 1   | 低电平触发 | 启用 |
-| Button 2 | GPIO 2   | 低电平触发 | 启用 |
+| Button 2 | GPIO 0   | 低电平触发 | 启用 |
 | Button 3 | GPIO 3   | 低电平触发 | 启用 |
+| Button 4 | GPIO 2   | 低电平触发 | 启用 |
 
 **接线说明：**
 - 按键一端连接对应的 GPIO 引脚
@@ -41,49 +41,50 @@
 - **事件处理**: 仅响应按下事件，释放事件记录但不发送
 
 ### ESP-NOW 通信
-- **发送方式**: 广播模式（MAC: FF:FF:FF:FF:FF:FF）
-- **数据格式**: 单字节数据（0-3），代表按下的按键编号
-- **发送时机**: 按键按下并消抖确认后
-- **统计信息**: 实时显示发送成功/失败统计
+- **发送方式**: 单播到主机（默认 MAC: `AC:EB:E6:1D:D7:84`）
+- **数据格式**: Self-checking 界面进入时自动发送 ASCII 字符串 `A4`；按键控制界面发送 `A1` 表示启动，`A2` 表示停止，`A3` 表示重启
+- **发送时机**: 每次进入 Self-checking 界面发送一次 `A4`；进入“按键控制”界面后按下按键 1-3 分别发送 `A1/A2/A3`
+- **统计信息**: Self-checking 和按键控制界面都会显示发送结果；对应页面会显示累计发送次数
 
 ### 日志输出
 系统启动后会显示详细的配置信息和运行状态：
 
 ```
 ╔════════════════════════════════════════════════════════╗
-║           BUTTON MONITORING ACTIVATED                  ║
+║              OLED MENU ACTIVATED                       ║
 ║                                                        ║
 ║  Button Configuration:                                 ║
-║    Button 0: GPIO0                                     ║
 ║    Button 1: GPIO1                                     ║
-║    Button 2: GPIO2                                     ║
+║    Button 2: GPIO0                                     ║
 ║    Button 3: GPIO3                                     ║
+║    Button 4: GPIO2                                     ║
 ║                                                        ║
 ║  Features:                                             ║
 ║    1. Debouncing: 50ms                                ║
 ║    2. Scan interval: 20ms                             ║
-║    3. Send via ESP-NOW on press                       ║
+║    3. Menu controlled ESP-NOW TX                      ║
 ║                                                        ║
 ╚════════════════════════════════════════════════════════╝
 ```
 
-当按键按下时，会输出：
+进入 Self-checking 界面时，会输出：
 ```
-[BUTTON] Button 0 pressed -> Sent via ESP-NOW (Total: 1)
+Enter Self-checking screen, command A4 -> ESP-NOW: ESP_OK
+```
+
+在按键控制界面按下按键 1-3 时，会输出：
+```
+Menu command A1 -> ESP-NOW: ESP_OK
 ```
 
 ### OLED 显示内容
 
-OLED 上会实时显示 8 行状态信息，包括：
+OLED 菜单包含：
 
-- 系统启动状态
-- OLED 接线信息
-- 按键 GPIO 状态
-- ESP-NOW 初始化状态
-- 按键累计次数
-- 最近一次按下的按键编号
-- 最近一次 ESP-NOW 发送结果
-- 系统运行状态
+- 主菜单：按键 1 进入 Self-checking 界面，按键 2 进入信息展示界面，按键 3 进入按键控制界面
+- Self-checking 界面：每次进入自动发送一次 `A4`，页面显示最近发送结果和累计发送次数，按键 4 返回主菜单
+- 信息展示界面：显示 BLE 状态、ESP-NOW 状态，以及最近一次从 BLE 接收到的单字节数据（HEX），按键 4 返回主菜单
+- 按键控制界面：按键 1 发送 `A1`（启动），按键 2 发送 `A2`（停止），按键 3 发送 `A3`（重启），按键 4 返回主菜单
 
 ## 编译与烧录
 
@@ -153,26 +154,26 @@ button_task_start();
 button_event_t event;
 if (button_task_get_event(&event) == ESP_OK) {
     if (event.pressed) {
-        // event.button_id 包含按键编号 (0-3)
-        // 通过 ESP-NOW 发送
-        espnow_comm_send_broadcast(&event.button_id, 1);
+        // event.button_id 是内部编号 0-3，对应外部按键 1-4，当前用于菜单控制
+        // Self-checking 界面进入时会自动发送 A4
+        // 按键控制界面会将 A1/A2/A3 通过 ESP-NOW 发送
     }
 }
 ```
 
 ## 主机接收示例
 
-主机设备需要监听 ESP-NOW 广播数据包，解析接收到的单字节数据：
+主机设备需要监听 ESP-NOW 单播数据包，解析收到的 ASCII 字符串：
 
-- 收到 `0x00`: Button 0 被按下
-- 收到 `0x01`: Button 1 被按下
-- 收到 `0x02`: Button 2 被按下
-- 收到 `0x03`: Button 3 被按下
+- 收到 `A1`: 启动
+- 收到 `A2`: 停止
+- 收到 `A3`: 重启
+- 收到 `A4`: 自检
 
 ## 注意事项
 
 1. **GPIO 限制**: 使用 GPIO 0-3，确保这些引脚未被其他功能占用
-2. **WiFi 信道**: 确保从机与主机在同一 WiFi 信道（默认信道 6）
+2. **WiFi 信道**: 确保从机与主机在同一 WiFi 信道（默认信道 1）
 3. **电源要求**: 确保供电稳定，避免按键操作时复位
 4. **距离限制**: ESP-NOW 有效距离约 100-200 米（空旷环境）
 
@@ -217,6 +218,7 @@ if (button_task_get_event(&event) == ESP_OK) {
 - ✅ OLED 接线固定为 `SCL=GPIO6`、`SDA=GPIO7`
 - ✅ 移除串口相关功能，工程不再依赖 UART
 - ✅ OLED 实时显示启动状态、按键事件与系统状态
+- ✅ Self-checking 界面进入时自动发送 `A4`
 
 ### v1.0 - 初始版本
 - 基础 ESP-NOW 通信功能

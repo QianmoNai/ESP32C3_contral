@@ -3,6 +3,7 @@
 #include "esp_wifi.h"
 #include "esp_mac.h"
 #include "esp_event.h"
+#include "ble_manager.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -14,14 +15,25 @@ static const char *TAG = "espnow_comm";
 // 消息队列句柄
 static QueueHandle_t espnow_recv_queue = NULL;
 static bool espnow_initialized = false;
+static portMUX_TYPE host_response_lock = portMUX_INITIALIZER_UNLOCKED;
+static espnow_self_check_status_t last_self_check_status = ESPNOW_SELF_CHECK_IDLE;
 static uint8_t host_mac[ESP_NOW_ETH_ALEN] = {HOST_MAC_ADDR_0, HOST_MAC_ADDR_1, HOST_MAC_ADDR_2, 
                                               HOST_MAC_ADDR_3, HOST_MAC_ADDR_4, HOST_MAC_ADDR_5};
+static bool host_response_pending = false;
+static uint8_t host_response_value = 0xFF;
 
 static esp_err_t ensure_wifi_stack_ready(wifi_mode_t requested_mode);
 static wifi_mode_t merge_wifi_mode(wifi_mode_t current_mode, wifi_mode_t requested_mode);
 static esp_err_t ensure_wifi_started(void);
 static esp_err_t configure_channel_for_espnow(uint8_t requested_channel);
 static esp_err_t ensure_host_peer_registered(void);
+static void clear_host_response_locked(void);
+static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t *response);
+static bool is_self_check_command(const uint8_t *data, uint8_t len);
+static void set_last_self_check_status(espnow_self_check_status_t status);
+static esp_err_t send_to_host_raw(const uint8_t *data, uint8_t len);
+
+#define SELF_CHECK_TIMEOUT_MS 500
 
 // ESP-NOW 发送回调函数
 static void espnow_send_cb(const uint8_t *mac_addr, esp_now_send_status_t status)
@@ -73,6 +85,15 @@ static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *
     ESP_LOGI(TAG, "ESPNOW: [%lu] RECV - %d bytes from %02X:%02X:%02X:%02X:%02X:%02X (RSSI: %d dBm)", 
              recv_count, len, msg.mac_addr[0], msg.mac_addr[1], msg.mac_addr[2], 
              msg.mac_addr[3], msg.mac_addr[4], msg.mac_addr[5], rssi);
+
+    if (memcmp(msg.mac_addr, host_mac, ESP_NOW_ETH_ALEN) == 0 &&
+        len == 1 && (data[0] == 0x00 || data[0] == 0x01)) {
+        portENTER_CRITICAL(&host_response_lock);
+        host_response_value = data[0];
+        host_response_pending = true;
+        portEXIT_CRITICAL(&host_response_lock);
+        ESP_LOGI(TAG, "ESPNOW: Host self-check response 0x%02X captured", data[0]);
+    }
     
     // 打印数据内容（十六进制格式）
     if (len > 0) {
@@ -108,6 +129,59 @@ static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *
         ESP_LOGD(TAG, "ESPNOW: Message queued successfully (Queue items: %d)", 
                  uxQueueMessagesWaiting(espnow_recv_queue));
     }
+}
+
+static void clear_host_response_locked(void)
+{
+    host_response_pending = false;
+    host_response_value = 0xFF;
+}
+
+static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t *response)
+{
+    TickType_t start_tick;
+    TickType_t timeout_ticks;
+
+    if (!espnow_initialized || response == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    start_tick = xTaskGetTickCount();
+    timeout_ticks = pdMS_TO_TICKS(timeout_ms);
+
+    while ((xTaskGetTickCount() - start_tick) < timeout_ticks) {
+        bool pending = false;
+        uint8_t value = 0xFF;
+
+        portENTER_CRITICAL(&host_response_lock);
+        pending = host_response_pending;
+        value = host_response_value;
+        if (pending) {
+            clear_host_response_locked();
+        }
+        portEXIT_CRITICAL(&host_response_lock);
+
+        if (pending) {
+            *response = value;
+            return ESP_OK;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    return ESP_ERR_TIMEOUT;
+}
+
+static bool is_self_check_command(const uint8_t *data, uint8_t len)
+{
+    return data != NULL && len == 1 && data[0] == 0xA4;
+}
+
+static void set_last_self_check_status(espnow_self_check_status_t status)
+{
+    portENTER_CRITICAL(&host_response_lock);
+    last_self_check_status = status;
+    portEXIT_CRITICAL(&host_response_lock);
 }
 
 static wifi_mode_t merge_wifi_mode(wifi_mode_t current_mode, wifi_mode_t requested_mode)
@@ -371,7 +445,7 @@ esp_err_t espnow_comm_send_unicast(const uint8_t* mac_addr, const uint8_t* data,
     return ret;
 }
 
-esp_err_t espnow_comm_send_to_host(const uint8_t* data, uint8_t len)
+static esp_err_t send_to_host_raw(const uint8_t* data, uint8_t len)
 {
     static uint32_t send_count = 0;
     
@@ -417,6 +491,45 @@ esp_err_t espnow_comm_send_to_host(const uint8_t* data, uint8_t len)
     return ret;
 }
 
+esp_err_t espnow_comm_send_to_host(const uint8_t* data, uint8_t len)
+{
+    esp_err_t ret;
+
+    if (!is_self_check_command(data, len)) {
+        return send_to_host_raw(data, len);
+    }
+
+    set_last_self_check_status(ESPNOW_SELF_CHECK_WAITING);
+
+    portENTER_CRITICAL(&host_response_lock);
+    clear_host_response_locked();
+    portEXIT_CRITICAL(&host_response_lock);
+
+    ret = send_to_host_raw(data, len);
+
+    if (ret != ESP_OK) {
+        set_last_self_check_status(ESPNOW_SELF_CHECK_HOST_OFFLINE);
+        ble_manager_notify_status_message("主机离线");
+        return ret;
+    }
+
+    uint8_t response = 0xFF;
+    if (wait_for_host_response(SELF_CHECK_TIMEOUT_MS, &response) == ESP_OK) {
+        if (response == 0x01) {
+            set_last_self_check_status(ESPNOW_SELF_CHECK_PASS);
+            ble_manager_notify_status_message("自检通过");
+        } else {
+            set_last_self_check_status(ESPNOW_SELF_CHECK_FAIL);
+            ble_manager_notify_status_message("自检未通过");
+        }
+        return ret;
+    }
+
+    set_last_self_check_status(ESPNOW_SELF_CHECK_HOST_OFFLINE);
+    ble_manager_notify_status_message("主机离线");
+    return ret;
+}
+
 esp_err_t espnow_comm_receive(espnow_message_t* msg)
 {
     if (!msg || !espnow_initialized) {
@@ -428,6 +541,17 @@ esp_err_t espnow_comm_receive(espnow_message_t* msg)
     }
     
     return ESP_ERR_TIMEOUT;
+}
+
+espnow_self_check_status_t espnow_comm_get_last_self_check_status(void)
+{
+    espnow_self_check_status_t status;
+
+    portENTER_CRITICAL(&host_response_lock);
+    status = last_self_check_status;
+    portEXIT_CRITICAL(&host_response_lock);
+
+    return status;
 }
 
 bool espnow_comm_is_ready(void)
