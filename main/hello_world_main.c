@@ -42,7 +42,9 @@ typedef enum {
     SELF_CHECK_STATUS_IDLE = 0,
     SELF_CHECK_STATUS_WAITING,
     SELF_CHECK_STATUS_PASS,
-    SELF_CHECK_STATUS_FAIL,
+    SELF_CHECK_STATUS_MODULE1_OFFLINE,
+    SELF_CHECK_STATUS_MODULE2_OFFLINE,
+    SELF_CHECK_STATUS_ALL_MODULES_OFFLINE,
     SELF_CHECK_STATUS_HOST_OFFLINE,
 } self_check_status_t;
 
@@ -92,8 +94,12 @@ static self_check_status_t menu_get_self_check_status(void)
             return SELF_CHECK_STATUS_WAITING;
         case ESPNOW_SELF_CHECK_PASS:
             return SELF_CHECK_STATUS_PASS;
-        case ESPNOW_SELF_CHECK_FAIL:
-            return SELF_CHECK_STATUS_FAIL;
+        case ESPNOW_SELF_CHECK_MODULE1_OFFLINE:
+            return SELF_CHECK_STATUS_MODULE1_OFFLINE;
+        case ESPNOW_SELF_CHECK_MODULE2_OFFLINE:
+            return SELF_CHECK_STATUS_MODULE2_OFFLINE;
+        case ESPNOW_SELF_CHECK_ALL_MODULES_OFFLINE:
+            return SELF_CHECK_STATUS_ALL_MODULES_OFFLINE;
         case ESPNOW_SELF_CHECK_HOST_OFFLINE:
             return SELF_CHECK_STATUS_HOST_OFFLINE;
         case ESPNOW_SELF_CHECK_IDLE:
@@ -139,8 +145,14 @@ static void menu_render_self_check(uint32_t self_check_send_count, self_check_st
         case SELF_CHECK_STATUS_PASS:
             status_line = "PASS";
             break;
-        case SELF_CHECK_STATUS_FAIL:
-            status_line = "NOT PASS";
+        case SELF_CHECK_STATUS_MODULE1_OFFLINE:
+            status_line = "M1 OFFLINE";
+            break;
+        case SELF_CHECK_STATUS_MODULE2_OFFLINE:
+            status_line = "M2 OFFLINE";
+            break;
+        case SELF_CHECK_STATUS_ALL_MODULES_OFFLINE:
+            status_line = "ALL OFFLINE";
             break;
         case SELF_CHECK_STATUS_HOST_OFFLINE:
             status_line = "HOST OFFLINE";

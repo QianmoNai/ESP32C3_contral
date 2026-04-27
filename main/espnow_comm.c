@@ -20,7 +20,7 @@ static espnow_self_check_status_t last_self_check_status = ESPNOW_SELF_CHECK_IDL
 static uint8_t host_mac[ESP_NOW_ETH_ALEN] = {HOST_MAC_ADDR_0, HOST_MAC_ADDR_1, HOST_MAC_ADDR_2, 
                                               HOST_MAC_ADDR_3, HOST_MAC_ADDR_4, HOST_MAC_ADDR_5};
 static bool host_response_pending = false;
-static uint8_t host_response_value = 0xFF;
+static uint8_t host_response_value[4] = {0};
 
 static esp_err_t ensure_wifi_stack_ready(wifi_mode_t requested_mode);
 static wifi_mode_t merge_wifi_mode(wifi_mode_t current_mode, wifi_mode_t requested_mode);
@@ -28,8 +28,9 @@ static esp_err_t ensure_wifi_started(void);
 static esp_err_t configure_channel_for_espnow(uint8_t requested_channel);
 static esp_err_t ensure_host_peer_registered(void);
 static void clear_host_response_locked(void);
-static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t *response);
+static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t response[4]);
 static bool is_self_check_command(const uint8_t *data, uint8_t len);
+static bool is_host_self_check_response(const uint8_t *data, int len);
 static void set_last_self_check_status(espnow_self_check_status_t status);
 static esp_err_t send_to_host_raw(const uint8_t *data, uint8_t len);
 
@@ -87,12 +88,13 @@ static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *
              msg.mac_addr[3], msg.mac_addr[4], msg.mac_addr[5], rssi);
 
     if (memcmp(msg.mac_addr, host_mac, ESP_NOW_ETH_ALEN) == 0 &&
-        len == 1 && (data[0] == 0x00 || data[0] == 0x01)) {
+        is_host_self_check_response(data, len)) {
         portENTER_CRITICAL(&host_response_lock);
-        host_response_value = data[0];
+        memcpy(host_response_value, data, sizeof(host_response_value));
         host_response_pending = true;
         portEXIT_CRITICAL(&host_response_lock);
-        ESP_LOGI(TAG, "ESPNOW: Host self-check response 0x%02X captured", data[0]);
+        ESP_LOGI(TAG, "ESPNOW: Host self-check response %02X %02X %02X %02X captured",
+                 data[0], data[1], data[2], data[3]);
     }
     
     // 打印数据内容（十六进制格式）
@@ -134,10 +136,10 @@ static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *
 static void clear_host_response_locked(void)
 {
     host_response_pending = false;
-    host_response_value = 0xFF;
+    memset(host_response_value, 0, sizeof(host_response_value));
 }
 
-static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t *response)
+static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t response[4])
 {
     TickType_t start_tick;
     TickType_t timeout_ticks;
@@ -151,18 +153,18 @@ static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t *response)
 
     while ((xTaskGetTickCount() - start_tick) < timeout_ticks) {
         bool pending = false;
-        uint8_t value = 0xFF;
+        uint8_t value[4] = {0};
 
         portENTER_CRITICAL(&host_response_lock);
         pending = host_response_pending;
-        value = host_response_value;
+        memcpy(value, host_response_value, sizeof(value));
         if (pending) {
             clear_host_response_locked();
         }
         portEXIT_CRITICAL(&host_response_lock);
 
         if (pending) {
-            *response = value;
+            memcpy(response, value, 4);
             return ESP_OK;
         }
 
@@ -175,6 +177,18 @@ static esp_err_t wait_for_host_response(uint32_t timeout_ms, uint8_t *response)
 static bool is_self_check_command(const uint8_t *data, uint8_t len)
 {
     return data != NULL && len == 1 && data[0] == 0xA4;
+}
+
+static bool is_host_self_check_response(const uint8_t *data, int len)
+{
+    if (data == NULL || len != 4) {
+        return false;
+    }
+
+    return (data[0] == 0x00 || data[0] == 0x01) &&
+           (data[1] == 0x00 || data[1] == 0x01) &&
+           (data[2] == 0x00 || data[2] == 0x01) &&
+           (data[3] == 0x00 || data[3] == 0x01);
 }
 
 static void set_last_self_check_status(espnow_self_check_status_t status)
@@ -513,15 +527,26 @@ esp_err_t espnow_comm_send_to_host(const uint8_t* data, uint8_t len)
         return ret;
     }
 
-    uint8_t response = 0xFF;
-    if (wait_for_host_response(SELF_CHECK_TIMEOUT_MS, &response) == ESP_OK) {
-        if (response == 0x01) {
+    uint8_t response[4] = {0};
+    if (wait_for_host_response(SELF_CHECK_TIMEOUT_MS, response) == ESP_OK) {
+        if (response[0] == 0x01 && response[1] == 0x01) {
             set_last_self_check_status(ESPNOW_SELF_CHECK_PASS);
             ble_manager_notify_status_message("自检通过");
+        } else if (response[0] == 0x00 && response[1] == 0x01) {
+            set_last_self_check_status(ESPNOW_SELF_CHECK_MODULE1_OFFLINE);
+            ble_manager_notify_status_message("模块一离线");
+        } else if (response[0] == 0x01 && response[1] == 0x00) {
+            set_last_self_check_status(ESPNOW_SELF_CHECK_MODULE2_OFFLINE);
+            ble_manager_notify_status_message("模块二离线");
+        } else if (response[0] == 0x00 && response[1] == 0x00) {
+            set_last_self_check_status(ESPNOW_SELF_CHECK_ALL_MODULES_OFFLINE);
+            ble_manager_notify_status_message("模块全离线");
         } else {
-            set_last_self_check_status(ESPNOW_SELF_CHECK_FAIL);
+            set_last_self_check_status(ESPNOW_SELF_CHECK_ALL_MODULES_OFFLINE);
             ble_manager_notify_status_message("自检未通过");
         }
+        ESP_LOGI(TAG, "ESPNOW: Self-check bitmap slave1=%u slave2=%u slave3=%u slave4=%u",
+                 response[0], response[1], response[2], response[3]);
         return ret;
     }
 
